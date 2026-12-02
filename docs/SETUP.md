@@ -1,5 +1,16 @@
 # Guia Completo: Ambiente Coop Remoto com Tela Dividida Isolada (Monitor Virtual)
 
+> [!TIP]
+> **Caminho automatizado (recomendado):** rode `scripts\setup.ps1` como Administrador.
+> Ele instala Tailscale, Sunshine, ViGEmBus, OBS portable, Nucleus Co-op, o driver
+> VDD, as configs do Sunshine e os atalhos — de forma idempotente. Os passos
+> manuais restantes (login Tailscale, assistente hdwwiz se necessario, senha do
+> Sunshine e PIN do Moonlight) sao listados ao final. Para delegar tudo a um
+> agente de IA, use o prompt pronto em [PROMPT_IA.md](PROMPT_IA.md).
+>
+> O restante deste documento descreve a instalacao manual/passo a passo, util
+> como referencia ou fallback.
+
 Este repositório documenta a infraestrutura completa para rodar jogos cooperativos à distância como se fossem locais, permitindo tanto o modo split-screen clássico quanto o modo **telas cheias independentes para cada jogador**.
 
 > [!NOTE]
@@ -11,10 +22,10 @@ Este repositório documenta a infraestrutura completa para rodar jogos cooperati
 ## 1. Arquitetura da Solução
 
 1. **Rede Mesh P2P:** [Tailscale](https://tailscale.com/) cria uma VPN segura WireGuard direta entre as máquinas/celulares, contornando CGNAT sem abrir portas no roteador.
-2. **Streaming Host:** [Sunshine](https://github.com/LizardByte/Sunshine) roda no Windows com aceleração de hardware NVENC (RTX 3060).
+2. **Streaming Host:** [Sunshine](https://github.com/LizardByte/Sunshine) roda no Windows com aceleração de hardware por GPU (NVENC/AMF/QuickSync).
 3. **Cliente Remoto:** [Moonlight](https://moonlight-stream.org/) roda no celular ou PC do Player 2.
 4. **Controles Virtuais:** [ViGEmBus](https://github.com/nefarius/ViGEmBus) cria controles Xbox 360 virtuais para o Player 2.
-5. **Monitor Virtual:** [Virtual Display Driver (VDD x64)](https://github.com/VirtualDrivers/Virtual-Display-Driver) cria um segundo monitor virtual sob demanda (`\\.\DISPLAY5`).
+5. **Monitor Virtual:** [Virtual Display Driver (VDD x64)](https://github.com/VirtualDrivers/Virtual-Display-Driver) cria um segundo monitor virtual sob demanda (enumerado como `\\.\DISPLAYn` conforme a topologia).
 6. **Multi-Instâncias:** [Nucleus Co-op](https://nucleus-coop.github.io/) roda instâncias isoladas de jogos para cada jogador (Player 1 no monitor físico e Player 2 no monitor virtual).
 
 ---
@@ -49,7 +60,7 @@ Este repositório documenta a infraestrutura completa para rodar jogos cooperati
 > O Windows bloqueia a criação automática de nós de exibição virtuais feitos apenas com `pnputil /add-driver`. É necessário passar pelo assistente de hardware nativo do Windows:
 
 1. **Baixar e descompactar os drivers VDD:**
-   * Baixe o release `VirtualDisplayDriver-x64.zip` do repositório [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver).
+   * Baixe o asset `Signed-Driver-v*-x64.zip` do repositório [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (releases). O `setup.ps1` já faz isso automaticamente.
    * Extraia na pasta definitiva: `C:\VirtualDisplayDriver\VirtualDisplayDriver`.
 2. **Instalar os Certificados de Teste (Como Admin):**
    ```cmd
@@ -68,32 +79,48 @@ Este repositório documenta a infraestrutura completa para rodar jogos cooperati
 
 ---
 
-## 4. Configuração das Rotas no Sunshine (`apps.json`)
+## 4. Como o Sunshine sabe qual tela transmitir (`output_name`)
 
-Para que o Sunshine permita ao Moonlight escolher entre o modo normal e o modo tela cheia dedicada:
+O Sunshine não escolhe a tela pelo `apps.json` — quem manda é a diretiva
+`output_name` em `C:\Program Files\Sunshine\config\sunshine.conf`, que recebe o
+`device_id` (GUID) do display desejado.
 
-1. Obtenha os nomes das saídas usando a ferramenta nativa do Sunshine:
-   ```cmd
-   "C:\Program Files\Sunshine\tools\dxgi-info.exe"
-   ```
-   * O monitor físico será algo como `\\.\DISPLAY1`.
-   * O monitor virtual será algo como `\\.\DISPLAY2` ou `\\.\DISPLAY5`.
-2. Configure o arquivo `apps.json` (localizado em `C:\Program Files\Sunshine\config\apps.json`) com base no template em `configs/sunshine_apps.json`:
-   * **Desktop (Monitor Principal):** aponta para a tela física.
-   * **Coop Tela Cheia (Monitor Virtual):** aponta para a tela virtual (ex: `\\.\DISPLAY5`).
-3. Reinicie o serviço do Sunshine:
-   ```powershell
-   Restart-Service SunshineService
-   ```
+O `scripts\control_service.ps1` automatiza isso: ao ativar um modo, ele
+reinicia o serviço, lê a enumeração de displays no `sunshine.log` e grava o
+GUID correto do monitor virtual (o GUID muda conforme a topologia de telas,
+por isso é detectado em runtime — nunca hardcode).
+
+O `configs\sunshine_apps.json` define apenas os apps que aparecem no Moonlight
+(`Desktop` e `Nucleus Co-op`). Para adicionar um jogo, inclua uma entrada com
+`"cmd"` apontando para o executável.
 
 ---
 
 ## 5. Como Jogar na Prática
 
-1. **Modo Clássico (Split-Screen Compartilhado):**
+Tudo se resume a abrir o atalho **Central Coop** na área de trabalho:
+
+1. **Modo Normal (Monitor Físico Único):**
    * Usado em jogos como *A Way Out*, *It Takes Two*, etc.
-   * O Player 2 conecta no Moonlight e escolhe: **`Desktop (Monitor Principal)`**.
-2. **Modo Duas Telas Cheias (Sem Split-Screen):**
+   * O Sunshine transmite o monitor físico. O Player 2 conecta no Moonlight e escolhe **`Desktop`**.
+2. **Modo 2 Telas Cheias (Nucleus Co-op):**
    * Usado em jogos compatíveis com o Nucleus Co-op (*Borderlands*, *Left 4 Dead 2*, *Resident Evil*, etc.).
-   * O Host abre o **Nucleus Co-op**, escolhe o jogo, posiciona o Player 1 na Tela 1 e o Player 2 na Tela 2.
-   * O Player 2 conecta no Moonlight e escolhe: **`Coop Tela Cheia (Monitor 2)`**. Ele receberá **apenas a tela dele em 1080p cheia** no celular ou monitor remoto.
+   * O Host abre o **Nucleus Co-op** (botão no painel), posiciona o Player 1 na Tela 1 e o Player 2 na Tela 2.
+   * O Sunshine passa a transmitir o monitor virtual. O Player 2 conecta no Moonlight, escolhe **`Desktop`** e recebe **apenas a tela dele em tela cheia** no celular ou monitor remoto.
+3. **Modo Espelho Split-Screen:**
+   * Funciona com qualquer jogo local de tela dividida (corrida, tiro, coop).
+   * O OBS portable recorta a metade do jogador no monitor físico e projeta em tela cheia no monitor virtual.
+   * O Player 2 escolhe no painel o formato desejado (metade de baixo/cima, horizontal/vertical) antes de iniciar.
+
+---
+
+## 6. Transferência de Arquivos entre os PCs
+
+O painel **Central Coop** tem dois botões na parte inferior:
+
+* **Enviar Arquivo pro Player 2** — escolhe o arquivo, sobe um servidor HTTP temporário (30 min) escutando **somente no IP Tailscale** (`100.x.x.x:18777`) e copia o link para a área de transferência.
+* **Receber Arquivos** — descobre quem está enviando na rede Tailscale, baixa via BITS direto para `Downloads\Coop-Recebidos` com progresso e abre a pasta ao final.
+
+Funciona **entre contas Tailscale diferentes** (o Taildrop não funciona nesse caso) e até no celular: quem envia pode mandar o link por qualquer canal e o outro abre no navegador.
+
+> Na primeira vez, o Windows Firewall pode pedir permissão para o PowerShell — clique em "Permitir". O `setup.ps1` já cria a regra automaticamente na porta 18777.

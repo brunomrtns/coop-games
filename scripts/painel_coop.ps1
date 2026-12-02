@@ -1,4 +1,4 @@
-# Garantir instancia unica (encerrar janelas antigas do painel que tenham ficado abertas)
+﻿# Garantir instancia unica (encerrar janelas antigas do painel que tenham ficado abertas)
 $currentPid = $PID
 Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
     $_.ProcessId -ne $currentPid -and $_.CommandLine -like "*painel_coop.ps1*"
@@ -12,7 +12,7 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Central Coop - Gerenciador de Streaming e Telas"
-$form.Size = New-Object System.Drawing.Size(530, 720)
+$form.Size = New-Object System.Drawing.Size(530, 740)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
@@ -274,6 +274,238 @@ $btnAtualizar.Cursor = [System.Windows.Forms.Cursors]::Hand
 $btnAtualizar.Add_Click({ Atualizar-Tudo })
 $form.Controls.Add($btnAtualizar)
 
+# --- BOTOES DE TRANSFERENCIA DE ARQUIVOS (HTTP direto via IP Tailscale) ---
+$btnEnviar = New-Object System.Windows.Forms.Button
+$btnEnviar.Text = "Enviar Arquivo pro Player 2"
+$btnEnviar.Location = New-Object System.Drawing.Point(20, 672)
+$btnEnviar.Size = New-Object System.Drawing.Size(235, 38)
+$btnEnviar.Font = $fontBold
+$btnEnviar.ForeColor = [System.Drawing.Color]::White
+$btnEnviar.BackColor = [System.Drawing.Color]::FromArgb(22, 160, 90)
+$btnEnviar.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnEnviar.Cursor = [System.Windows.Forms.Cursors]::Hand
+$form.Controls.Add($btnEnviar)
+
+$btnReceber = New-Object System.Windows.Forms.Button
+$btnReceber.Text = "Receber Arquivos"
+$btnReceber.Location = New-Object System.Drawing.Point(265, 672)
+$btnReceber.Size = New-Object System.Drawing.Size(230, 38)
+$btnReceber.Font = $fontBold
+$btnReceber.ForeColor = [System.Drawing.Color]::White
+$btnReceber.BackColor = [System.Drawing.Color]::FromArgb(52, 73, 94)
+$btnReceber.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnReceber.Cursor = [System.Windows.Forms.Cursors]::Hand
+$form.Controls.Add($btnReceber)
+
+$script:CoopPort = 18777
+$script:CoopSendProc = $null
+
+function Get-TailscaleIp4 {
+    try {
+        return (& 'C:\Program Files\Tailscale\tailscale.exe' ip -4 2>$null | Select-Object -First 1)
+    } catch { return $null }
+}
+
+function Get-CoopPeers {
+    try {
+        $ts = tailscale status --json 2>$null | ConvertFrom-Json
+        return @($ts.Peer.PSObject.Properties.Value | Where-Object { $_.Online -eq $true } | ForEach-Object {
+            $ip = @($_.TailscaleIPs | Where-Object { $_ -like '100.*' }) | Select-Object -First 1
+            if ($ip) { [pscustomobject]@{ Name = $_.HostName; IP = $ip } }
+        })
+    } catch { return @() }
+}
+
+function Ensure-CoopFirewallRule {
+    $ruleName = "Coop Transfer $($script:CoopPort)"
+    $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+    if ($existing) { return $true }
+    try {
+        $args = "advfirewall firewall add rule name=`"$ruleName`" dir=in action=allow protocol=TCP localport=$($script:CoopPort) remoteip=100.64.0.0/10 profile=any"
+        $p = Start-Process netsh -Verb RunAs -ArgumentList $args -WindowStyle Hidden -Wait -PassThru
+        return ($p.ExitCode -eq 0)
+    } catch { return $false }
+}
+
+function Send-CoopFile {
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title = "Escolha o arquivo para enviar ao Player 2"
+    if ($dlg.ShowDialog() -ne 'OK') { return }
+
+    $myIp = Get-TailscaleIp4
+    if (-not $myIp) {
+        [System.Windows.Forms.MessageBox]::Show("Tailscale offline ou sem IPv4.`nAtive a rede no botao de privacidade primeiro.", "Enviar Arquivo")
+        return
+    }
+
+    # Garante automaticamente a regra do Firewall do Windows (1 clique de UAC apenas na 1a vez)
+    if (-not (Ensure-CoopFirewallRule)) {
+        [System.Windows.Forms.MessageBox]::Show("Nao foi possivel liberar a porta $($script:CoopPort) no Firewall do Windows.`nAceite o pedido de Administrador (UAC) para que o outro PC consiga baixar.", "Enviar Arquivo")
+        return
+    }
+
+    # Encerra envio anterior ainda ativo
+    if ($script:CoopSendProc -and -not $script:CoopSendProc.HasExited) {
+        try { $script:CoopSendProc.Kill() } catch {}
+        Start-Sleep -Milliseconds 600
+    }
+
+    $serverScript = Join-Path $PSScriptRoot 'coop_send_server.ps1'
+    $argLine = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$serverScript`" -FilePath `"$($dlg.FileName)`" -Port $($script:CoopPort) -TimeoutMin 30"
+    $script:CoopSendProc = Start-Process powershell -ArgumentList $argLine -PassThru -WindowStyle Hidden
+
+    # Aguarda o servidor subir e valida
+    $ok = $false
+    for ($i = 0; $i -lt 20 -and -not $ok; $i++) {
+        Start-Sleep -Milliseconds 300
+        try {
+            $c = New-Object System.Net.Sockets.TcpClient
+            $iar = $c.BeginConnect($myIp, $script:CoopPort, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne(400)) { $c.EndConnect($iar); $ok = $true }
+            $c.Close()
+        } catch {}
+    }
+    if (-not $ok) {
+        [System.Windows.Forms.MessageBox]::Show("O servidor de envio nao respondeu na porta $($script:CoopPort).`nVerifique o firewall do Windows (permita o PowerShell na rede Tailscale).", "Enviar Arquivo")
+        return
+    }
+
+    $link = "http://$myIp`:$($script:CoopPort)/"
+    try { [System.Windows.Forms.Clipboard]::SetText($link) } catch {}
+
+    [System.Windows.Forms.MessageBox]::Show(
+        "Envio iniciado!`n`nLink: $link`n(copiado para a area de transferencia)`n`nO Player 2 pode:`n- Clicar em 'Receber Arquivos' no painel dele, ou`n- Abrir o link no navegador (funciona ate no celular).`n`nO envio expira em 30 minutos.",
+        "Enviar Arquivo")
+}
+
+function Receive-CoopFiles {
+    $peers = @(Get-CoopPeers)
+    if ($peers.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show("Nenhum dispositivo Tailscale online.`nPeça para o outro PC clicar em 'Enviar Arquivo' primeiro.", "Receber Arquivos")
+        return
+    }
+
+    # Descobre quem esta servindo arquivo na porta combinada
+    $responders = @()
+    foreach ($p in $peers) {
+        $ok = $false
+        try {
+            $c = New-Object System.Net.Sockets.TcpClient
+            $iar = $c.BeginConnect($p.IP, $script:CoopPort, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne(1500)) { $c.EndConnect($iar); $ok = $true }
+            $c.Close()
+        } catch {}
+        if ($ok) { $responders += $p }
+    }
+
+    if ($responders.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show("Nenhum envio ativo encontrado.`nPeça para o outro PC clicar em 'Enviar Arquivo' no painel dele primeiro.", "Receber Arquivos")
+        return
+    }
+
+    $target = $responders[0]
+    if ($responders.Count -gt 1) {
+        $pick = New-Object System.Windows.Forms.Form
+        $pick.Text = "Escolha quem esta enviando"
+        $pick.Size = New-Object System.Drawing.Size(360, 200)
+        $pick.StartPosition = "CenterScreen"
+        $pick.FormBorderStyle = "FixedDialog"
+        $pick.MaximizeBox = $false
+        $lb = New-Object System.Windows.Forms.ListBox
+        $lb.Size = New-Object System.Drawing.Size(320, 95)
+        $lb.Location = New-Object System.Drawing.Point(12, 15)
+        $lb.Font = $fontRegular
+        foreach ($p in $responders) { [void]$lb.Items.Add("$($p.Name) ($($p.IP))") }
+        $lb.SelectedIndex = 0
+        $okBtn = New-Object System.Windows.Forms.Button
+        $okBtn.Text = "Baixar"
+        $okBtn.Size = New-Object System.Drawing.Size(120, 32)
+        $okBtn.Location = New-Object System.Drawing.Point(115, 122)
+        $okBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $pick.Controls.Add($lb); $pick.Controls.Add($okBtn)
+        $pick.AcceptButton = $okBtn
+        if ($pick.ShowDialog() -ne 'OK') { return }
+        $target = $responders[$lb.SelectedIndex]
+    }
+
+    $base = "http://$($target.IP):$($script:CoopPort)"
+    try {
+        $info = Invoke-RestMethod "$base/info" -TimeoutSec 5
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show("Falha ao consultar o envio em $($target.Name).`nTente novamente.", "Receber Arquivos")
+        return
+    }
+
+    $destDir = Join-Path $env:USERPROFILE 'Downloads\Coop-Recebidos'
+    New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+    $destFile = Join-Path $destDir ([IO.Path]::GetFileName($info.name))
+    $srcUrl = "$base/file"
+
+    # BITS: download assincrono robusto para arquivos grandes
+    $bitsOk = $false
+    $job = $null
+    try {
+        Get-BitsTransfer -Name 'CoopTransfer' -ErrorAction SilentlyContinue | Remove-BitsTransfer -ErrorAction SilentlyContinue
+        $job = Start-BitsTransfer -Source $srcUrl -Destination $destFile -Name 'CoopTransfer' -DisplayName 'Coop Transfer' -Asynchronous -ErrorAction Stop
+        $bitsOk = $true
+    } catch { $bitsOk = $false }
+
+    if ($bitsOk) {
+        $btnReceber.Enabled = $false
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        $form.Text = "Central Coop - Baixando: 0%"
+        $finalState = $null
+        $transientSince = $null
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($sw.Elapsed.TotalMinutes -lt 120) {
+            Start-Sleep -Milliseconds 500
+            [System.Windows.Forms.Application]::DoEvents()
+            $job = Get-BitsTransfer -Name 'CoopTransfer' -ErrorAction SilentlyContinue
+            if (-not $job) { break }
+            if ($job.BytesTotal -gt 0) {
+                $pct = [math]::Min(100, [math]::Round(100 * $job.BytesTransferred / $job.BytesTotal))
+                $form.Text = "Central Coop - Baixando: $pct% ($([math]::Round($job.BytesTransferred/1MB)) MB)"
+            }
+            if ($job.JobState -eq 'Transferred') { $finalState = 'ok'; break }
+            if ($job.JobState -in @('Error', 'Cancelled')) { $finalState = 'err'; break }
+            if ($job.JobState -eq 'TransientError') {
+                if (-not $transientSince) { $transientSince = Get-Date }
+                elseif (((Get-Date) - $transientSince).TotalSeconds -ge 15) { $finalState = 'err'; break }
+            } else {
+                $transientSince = $null
+            }
+        }
+        if ($finalState -eq 'ok') {
+            try { Complete-BitsTransfer $job } catch {}
+            $form.Text = "Central Coop - Gerenciador de Streaming e Telas"
+            $form.Cursor = [System.Windows.Forms.Cursors]::Default
+            $btnReceber.Enabled = $true
+            [System.Windows.Forms.MessageBox]::Show("Download concluido:`n$destFile", "Receber Arquivos")
+            Invoke-Item $destDir
+        } else {
+            try { $job | Remove-BitsTransfer -ErrorAction SilentlyContinue } catch {}
+            $form.Text = "Central Coop - Gerenciador de Streaming e Telas"
+            $form.Cursor = [System.Windows.Forms.Cursors]::Default
+            $btnReceber.Enabled = $true
+            [System.Windows.Forms.MessageBox]::Show("Download falhou ou expirou (2h).`nVerifique se o envio do outro PC ainda esta ativo.", "Receber Arquivos")
+        }
+        return
+    }
+
+    # Fallback: WebClient sincrono
+    try {
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        $wc = New-Object System.Net.WebClient
+        $wc.DownloadFile($srcUrl, $destFile)
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
+        [System.Windows.Forms.MessageBox]::Show("Download concluido:`n$destFile", "Receber Arquivos")
+        Invoke-Item $destDir
+    } catch {
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
+        [System.Windows.Forms.MessageBox]::Show("Falha no download:`n$_", "Receber Arquivos")
+    }
+}
+
 # --- FUNCAO PRINCIPAL DE ATUALIZACAO ---
 function Atualizar-Tudo {
     # 1. Verificar Tailscale
@@ -300,8 +532,10 @@ function Atualizar-Tudo {
     }
 
     # 2. Verificar Monitor Virtual
-    $vddDev = Get-PnpDevice | Where-Object { $_.InstanceId -like "*ROOT\DISPLAY\0000*" } -ErrorAction SilentlyContinue
-    $vddAtivo = ($vddDev -and $vddDev.Status -eq "OK")
+    $vddDev = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
+        $_.FriendlyName -match 'Virtual Display' -or $_.InstanceId -match '^ROOT\\DISPLAY\\\d+$'
+    } | Select-Object -First 1
+    $vddAtivo = ($vddDev -and $vddDev.Status -eq 'OK')
 
     if ($vddAtivo) {
         $lblStatusVDD.Text = "● Monitor Virtual: ATIVO (Pronto para Streaming P2)"
@@ -358,7 +592,7 @@ $btnModo1.Add_Click({
     $btnModo1.Enabled = $false
     # Parar OBS se estiver rodando
     Get-Process obs64 -ErrorAction SilentlyContinue | Stop-Process -Force
-    $controlPath = "C:\Users\Bruno\coop-games\scripts\control_service.ps1"
+    $controlPath = Join-Path $PSScriptRoot 'control_service.ps1'
     Start-Process powershell -Verb RunAs -ArgumentList "-WindowStyle Hidden -ExecutionPolicy Bypass -File `"$controlPath`" disable" -Wait
     Atualizar-Tudo
     $btnModo1.Enabled = $true
@@ -370,7 +604,7 @@ $btnModo2.Add_Click({
     $btnModo2.Enabled = $false
     # Parar OBS se estiver rodando para liberar o monitor para o Nucleus
     Get-Process obs64 -ErrorAction SilentlyContinue | Stop-Process -Force
-    $controlPath = "C:\Users\Bruno\coop-games\scripts\control_service.ps1"
+    $controlPath = Join-Path $PSScriptRoot 'control_service.ps1'
     Start-Process powershell -Verb RunAs -ArgumentList "-WindowStyle Hidden -ExecutionPolicy Bypass -File `"$controlPath`" enable" -Wait
     Atualizar-Tudo
     $btnModo2.Enabled = $true
@@ -394,11 +628,11 @@ $btnStartMirror.Add_Click({
 
     # Ativar monitor virtual (em pe nos cortes verticais, deitado nos horizontais)
     $orientation = "landscape"; if ($modeParam -like "Vertical_*") { $orientation = "portrait" }
-    $controlPath = "C:\Users\Bruno\coop-games\scripts\control_service.ps1"
+    $controlPath = Join-Path $PSScriptRoot 'control_service.ps1'
     Start-Process powershell -Verb RunAs -ArgumentList "-WindowStyle Hidden -ExecutionPolicy Bypass -File `"$controlPath`" enable $orientation" -Wait
 
     # Executar script de controle do espelho
-    $mirrorScript = "C:\Users\Bruno\coop-games\scripts\control_split_mirror.ps1"
+    $mirrorScript = Join-Path $PSScriptRoot 'control_split_mirror.ps1'
     & $mirrorScript -Action start -Mode $modeParam
 
     Start-Sleep -Seconds 1
@@ -406,10 +640,13 @@ $btnStartMirror.Add_Click({
     [System.Windows.Forms.MessageBox]::Show("Modo Espelho Split ativado!`n`n- Formato: $($cmbDivisao.SelectedItem)`n- Monitor Virtual: ATIVO (transmitindo para o celular)`n- OBS: Projetando recorte em tela cheia`n`nAgora abra o jogo desejado no seu PC e conecte o celular via Moonlight!", "Modo Espelho Split")
 })
 
+$btnReceber.Add_Click({ Receive-CoopFiles })
+$btnEnviar.Add_Click({ Send-CoopFile })
+
 # Evento Parar Espelho
 $btnStopMirror.Add_Click({
     $btnStopMirror.Enabled = $false
-    $mirrorScript = "C:\Users\Bruno\coop-games\scripts\control_split_mirror.ps1"
+    $mirrorScript = Join-Path $PSScriptRoot 'control_split_mirror.ps1'
     & $mirrorScript -Action stop
     Atualizar-Tudo
     [System.Windows.Forms.MessageBox]::Show("Espelho do Player 2 encerrado com sucesso.`n`nOBS finalizado (0% consumo de GPU).", "Espelho Encerrado")

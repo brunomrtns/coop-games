@@ -1,4 +1,4 @@
-﻿{
+{
   "env": {},
   "apps": [
     {
@@ -6,13 +6,8 @@
       "image-path": "desktop.png"
     },
     {
-      "name": "Gears 5",
-      "cmd": "C:\\Users\\Bruno\\Downloads\\Gears.5-SteamRIP.com\\Gears 5\\GearGame\\Binaries\\Steam\\Gears5.exe",
-      "image-path": "desktop.png"
-    },
-    {
-      "name": "A Way Out",
-      "cmd": "C:\\Users\\Bruno\\Downloads\\A-Way-Out-SteamRIP.com\\A Way Out\\Haze1\\Binaries\\Win64\\AWayOut.exe",
+      "name": "Nucleus Co-op",
+      "cmd": "C:\\NucleusCo-op\\NucleusCoop.exe",
       "image-path": "desktop.png"
     }
   ]

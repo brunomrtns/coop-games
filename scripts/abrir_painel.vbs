@@ -1,2 +1,4 @@
-Set WshShell = CreateObject("WScript.Shell")
-WshShell.Run "powershell -ExecutionPolicy Bypass -WindowStyle Hidden -File ""C:\Users\Bruno\coop-games\scripts\painel_coop.ps1""", 0, False
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set sh = CreateObject("WScript.Shell")
+scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
+sh.Run "powershell -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & scriptDir & "\painel_coop.ps1""", 0, False
